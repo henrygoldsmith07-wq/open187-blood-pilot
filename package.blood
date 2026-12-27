@@ -1,0 +1,5 @@
+Package {
+    name: "archive-index"
+    version: "0.1.0"
+    entry: "archive_index.main"
+}

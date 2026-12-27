@@ -1,0 +1,360 @@
+namespace archive_index
+
+test "kind_of maps extensions like the Node script" {
+    assert kind_of("a.md") == "markdown"
+    assert kind_of("a.TXT") == "text"
+    assert kind_of("a.json") == "json"
+    assert kind_of("a.yml") == "yaml"
+    assert kind_of("a.yaml") == "yaml"
+    assert kind_of("a.html") == "html"
+    assert kind_of("a.css") == "css"
+    assert kind_of("a.mjs") == "script"
+    assert kind_of("a.js") == "script"
+    assert kind_of("a.ps1") == "script"
+    assert kind_of("a.bat") == "script"
+    assert kind_of("a.cmd") == "script"
+    assert kind_of("a.jpg") == "image"
+    assert kind_of("a.JPEG") == "image"
+    assert kind_of("a.png") == "image"
+    assert kind_of("a.gif") == "image"
+    assert kind_of("a.webp") == "image"
+    assert kind_of("a.mp4") == "video"
+    assert kind_of("a.mov") == "video"
+    assert kind_of("a.webm") == "video"
+    assert kind_of("a.tar.gz") == "other"
+    assert kind_of(".gitignore") == "other"
+    assert kind_of("tools/archive-index/build-index.mjs") == "script"
+}
+
+test "sha256_hex matches FIPS 180-4 vectors" {
+    assert sha256_hex(std.bytes.of_str("")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "canonicalize strips CR from CRLF in text kinds only" {
+    let crlf = std.bytes.of_str("a\r\nb\rc\n")
+    let canon = canonicalize(move crlf, "markdown")
+    assert canon.len() == 6
+    assert canon[0] == 97u8 && canon[1] == 10u8 && canon[2] == 98u8 && canon[3] == 13u8 && canon[4] == 99u8 && canon[5] == 10u8
+    let bin = std.bytes.of_str("a\r\nb")
+    let kept = canonicalize(move bin, "image")
+    assert kept.len() == 4
+}
+
+test "json_escape matches JSON.stringify" {
+    assert json_escape("plain") == "plain"
+    assert json_escape("a\"b\\c") == "a\\\"b\\\\c"
+    assert json_escape("line\nnext\ttab") == "line\\nnext\\ttab"
+    assert json_escape("bell\u{7}") == "bell\\u0007"
+}
+
+test "format helpers match the Node script" {
+    assert format_size(0) == "0 B"
+    assert format_size(1023) == "1023 B"
+    assert format_size(1024) == "1 KB"
+    assert format_size(1536) == "2 KB"
+    assert format_size(1048575) == "1024 KB"
+    assert format_size(1048576) == "1.0 MB"
+    assert format_size(1572864) == "1.5 MB"
+    assert format_bytes(1023) == "1023 B"
+    assert format_bytes(1024) == "1.0 KB"
+    assert format_bytes(1048576) == "1.00 MB"
+    assert format_bytes(1234567) == "1.18 MB"
+    assert group_thousands(0) == "0"
+    assert group_thousands(999) == "999"
+    assert group_thousands(1000) == "1,000"
+    assert group_thousands(1234567) == "1,234,567"
+}
+
+fn sample_manifest() -> Manifest {
+    Manifest {
+        schema: 1,
+        generator: GENERATOR.clone(),
+        totals: Totals { files: 2, bytes: 23 },
+        files: [
+            FileRow {
+                path: "README.md",
+                bytes: 19,
+                kind: "markdown",
+                sha256: "b393bc97cea9b490b667a270549a70ee9f4f1712e6720b02f2de0c3c4b02c1a1",
+                description: "Project overview and contents",
+            },
+            FileRow {
+                path: "assets/gallery/img-01.jpg",
+                bytes: 4,
+                kind: "image",
+                sha256: "f8146b6cb4961f87a1519047b8c83402754ed108ade55457d43166e564b7b4fe",
+                description: "Gallery image 1 of 13",
+            },
+        ],
+    }
+}
+
+test "heading_from_text handles BOM, CRLF, markup and truncation" {
+    assert heading_from_text("# Notes\r\nline two\r\n") == "Notes"
+    assert heading_from_text("\u{FEFF}# BOM title\n") == "BOM title"
+    assert heading_from_text("# **Bold** `code`  title\n") == "Bold code title"
+    assert heading_from_text("first line\nsecond\n") == "first line"
+    assert heading_from_text("#   \nnext\n") == ""
+    assert heading_from_text("#\nfirst\n") == "#"
+    assert heading_from_text("") == ""
+    let long = "# "
+    for i in 0..130u64 {
+        let _ = i
+        long.push("A")
+    }
+    long.push("\n")
+    let h = heading_from_text(long)
+    assert h.len() == 130
+    let t = truncate(h, 110)
+    assert t.len() == 112
+    assert t.ends_with("…")
+    assert describe_with("long.md", h).len() == 112
+}
+
+test "describe_with covers fixed, directory rules and fallback" {
+    assert describe_with("README.md", "") == "Project overview and contents"
+    assert describe_with("assets/gallery/img-01.jpg", "") == "Gallery image 1 of 13"
+    assert describe_with("assets/gallery/img-abc.jpg", "") == "Gallery image img-abc.jpg of 13"
+    assert describe_with("assets/ads/img-03.jpg", "") == "Ad creative 3 of 5"
+    assert describe_with("shared/photos/a.png", "") == "Team photo (29 Nov 2026)"
+    assert describe_with("plain.md", "just text") == "just text"
+    assert describe_with("plain.md", "") == "markdown file"
+    assert describe_with("data.bin", "") == "other file"
+    assert describe_with("PHOTO.JPG", "") == "image file"
+    assert describe_with("sub/INDEX.md", "Sub index") == "Sub index"
+}
+
+test "render_json matches JSON.stringify(manifest, null, 2)" {
+    let m = sample_manifest()
+    let expected = "{\n"
+    expected.push("  \"schema\": 1,\n")
+    expected.push("  \"generator\": \"tools/archive-index/build-index.mjs\",\n")
+    expected.push("  \"totals\": {\n")
+    expected.push("    \"files\": 2,\n")
+    expected.push("    \"bytes\": 23\n")
+    expected.push("  },\n")
+    expected.push("  \"files\": [\n")
+    expected.push("    {\n")
+    expected.push("      \"path\": \"README.md\",\n")
+    expected.push("      \"bytes\": 19,\n")
+    expected.push("      \"kind\": \"markdown\",\n")
+    expected.push("      \"sha256\": \"b393bc97cea9b490b667a270549a70ee9f4f1712e6720b02f2de0c3c4b02c1a1\",\n")
+    expected.push("      \"description\": \"Project overview and contents\"\n")
+    expected.push("    },\n")
+    expected.push("    {\n")
+    expected.push("      \"path\": \"assets/gallery/img-01.jpg\",\n")
+    expected.push("      \"bytes\": 4,\n")
+    expected.push("      \"kind\": \"image\",\n")
+    expected.push("      \"sha256\": \"f8146b6cb4961f87a1519047b8c83402754ed108ade55457d43166e564b7b4fe\",\n")
+    expected.push("      \"description\": \"Gallery image 1 of 13\"\n")
+    expected.push("    }\n")
+    expected.push("  ]\n")
+    expected.push("}\n")
+    assert render_json(m) == expected
+}
+
+test "render_markdown matches the Node INDEX.md layout" {
+    let m = sample_manifest()
+    let expected = "# Archive index\n\n"
+    expected.push("Generated by `node tools/archive-index/build-index.mjs` from the files in this repository. Do not edit by hand: re-run the script after adding or changing files, then verify with `node tools/archive-index/build-index.mjs --check`.\n\n")
+    expected.push("- **Files:** 2\n")
+    expected.push("- **Total size:** 23 B (23 bytes)\n")
+    expected.push("- **Machine-readable manifest:** [index.json](index.json) (full SHA-256 per file)\n\n")
+    expected.push("## Root files\n\n")
+    expected.push("| File | Size | Kind | SHA-256 | Description |\n")
+    expected.push("| --- | ---: | --- | --- | --- |\n")
+    expected.push("| [README.md](README.md) | 19 B | markdown | `b393bc97cea9` | Project overview and contents |\n\n")
+    expected.push("## assets/\n\n")
+    expected.push("| File | Size | Kind | SHA-256 | Description |\n")
+    expected.push("| --- | ---: | --- | --- | --- |\n")
+    expected.push("| [gallery/img-01.jpg](assets/gallery/img-01.jpg) | 4 B | image | `f8146b6cb496` | Gallery image 1 of 13 |\n")
+    assert render_markdown(m) == expected
+}
+
+test "check_manifest passes and reports drift without touching disk" {
+    let m = sample_manifest()
+    let json = render_json(m)
+    let md = render_markdown(m)
+    assert check_manifest(m, .Some(json.clone()), .Some(md.clone())).len() == 0
+    let missing = check_manifest(m, .None, .None)
+    assert missing.len() == 2
+    assert missing[0] == "index.json is missing"
+    assert missing[1] == "INDEX.md is missing"
+    let bad_json = check_manifest(m, .Some("{not json"), .Some(md.clone()))
+    assert bad_json.len() == 1
+    assert bad_json[0].starts_with("index.json is not valid JSON: ")
+    let stale_md = check_manifest(m, .Some(json.clone()), .Some("old\n"))
+    assert stale_md.len() == 1
+    assert stale_md[0] == "INDEX.md is out of date with the files (re-run the script)"
+}
+
+test "check_manifest reports changed, unlisted, missing, stale and totals" {
+    let m = sample_manifest()
+    let json = render_json(m)
+    let md = render_markdown(m)
+    let changed = sample_manifest()
+    changed.files[0].bytes = 20
+    changed.files[0].sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+    changed.totals.bytes = 24
+    let p = check_manifest(changed, .Some(json.clone()), .Some(md.clone()))
+    assert p[0].starts_with("changed file: README.md (19 -> 20 bytes, sha256 b393bc97cea9 -> 000000000000)")
+    assert p[1].starts_with("totals differ: index.json says 2 files / 23 bytes, tree has 2 files / 24 bytes")
+    assert p[2] == "INDEX.md is out of date with the files (re-run the script)"
+    let extra = sample_manifest()
+    extra.files.push(FileRow {
+        path: "extra.md",
+        bytes: 1,
+        kind: "markdown",
+        sha256: "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
+        description: "markdown file",
+    })
+    extra.totals.files = 3
+    extra.totals.bytes = 24
+    let p2 = check_manifest(extra, .Some(json.clone()), .Some(render_markdown(extra)))
+    assert p2[0] == "unlisted file: extra.md"
+    assert p2[1].starts_with("totals differ: index.json says 2 files / 23 bytes, tree has 3 files / 24 bytes")
+    let fewer = sample_manifest()
+    let _ = fewer.files.pop()?
+    fewer.totals.files = 1
+    fewer.totals.bytes = 19
+    let p3 = check_manifest(fewer, .Some(json.clone()), .Some(render_markdown(fewer)))
+    assert p3[0] == "missing file: assets/gallery/img-01.jpg"
+    assert p3[1].starts_with("totals differ: index.json says 2 files / 23 bytes, tree has 1 files / 19 bytes")
+    let stale = sample_manifest()
+    stale.files[0].description = "different"
+    let p4 = check_manifest(stale, .Some(json.clone()), .Some(render_markdown(stale)))
+    assert p4[0] == "stale metadata: README.md"
+}
+
+fn fixture() -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/repo/docs")?
+    std.sys.Fs.make_dir_all("/repo/assets/gallery")?
+    std.sys.Fs.make_dir_all("/repo/.git")?
+    std.sys.write_text("/repo/README.md", "# Project overview\n")?
+    std.sys.write_text("/repo/docs/guide.md", "# Usage guide\n")?
+    std.sys.write_text("/repo/assets/logo.png", "png")?
+    std.sys.write_text("/repo/assets/gallery/img-01.jpg", "jpg")?
+    std.sys.write_text("/repo/assets/gallery/img-2.png", "png")?
+    std.sys.write_text("/repo/notes.txt", "# Notes\r\nline two\r\n")?
+    std.sys.write_text("/repo/plain.md", "just text\n")?
+    std.sys.write_text("/repo/data.bin", "abc")?
+    std.sys.write_text("/repo/.git/config", "[core]\n")?
+    std.sys.write_text("/repo/INDEX.md", "old index\n")?
+    std.sys.write_text("/repo/index.json", "{}\n")?
+}
+
+test "compute builds the manifest from a MemFs tree" {
+    provide { std.sys.MemFs } {
+        fixture()?
+        let m = compute("/repo")?
+        assert m.totals.files == 8
+        assert m.files.len() == 8
+        assert m.totals.bytes == 72
+        assert m.files[0].path == "README.md"
+        assert m.files[0].bytes == 19
+        assert m.files[0].description == "Project overview and contents"
+        assert m.files[1].path == "assets/gallery/img-01.jpg"
+        assert m.files[1].description == "Gallery image 1 of 13"
+        assert m.files[2].path == "assets/gallery/img-2.png"
+        assert m.files[2].description == "Gallery image 2 of 13"
+        assert m.files[3].path == "assets/logo.png"
+        assert m.files[3].description == "Project logo"
+        assert m.files[4].path == "data.bin"
+        assert m.files[4].kind == "other"
+        assert m.files[4].description == "other file"
+        assert m.files[4].sha256 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert m.files[5].path == "docs/guide.md"
+        assert m.files[5].bytes == 14
+        assert m.files[5].description == "Usage guide"
+        assert m.files[6].path == "notes.txt"
+        assert m.files[6].bytes == 17
+        assert m.files[6].description == "Notes"
+        assert m.files[7].path == "plain.md"
+        assert m.files[7].description == "just text"
+        let total: u64 = 0
+        for f in m.files { total += f.bytes }
+        assert m.totals.bytes == total
+    }
+}
+
+test "render_json and render_markdown are deterministic" {
+    provide { std.sys.MemFs } {
+        fixture()?
+        let m = compute("/repo")?
+        let json = render_json(m)
+        assert json.starts_with("{\n  \"schema\": 1,\n  \"generator\": \"tools/archive-index/build-index.mjs\",\n  \"totals\": {\n    \"files\": 8,\n")
+        assert json.ends_with("  ]\n}\n")
+        let md = render_markdown(m)
+        assert md.starts_with("# Archive index\n\nGenerated by `node tools/archive-index/build-index.mjs`")
+        assert md.contains("## Root files\n")
+        assert md.contains("## assets/\n")
+        assert md.contains("## docs/\n")
+        assert md.contains("| [README.md](README.md) | 19 B | markdown | `")
+        assert md.contains("| [gallery/img-01.jpg](assets/gallery/img-01.jpg) | 3 B | image | `")
+        assert md.contains("| [logo.png](assets/logo.png) | 3 B | image | `")
+        assert md.contains("| [guide.md](docs/guide.md) | 14 B | markdown | `")
+    }
+}
+
+test "index.json decodes back into a Manifest" {
+    provide { std.sys.MemFs } {
+        fixture()?
+        let m = compute("/repo")?
+        let text = render_json(m)
+        let back = std.json.decode<Manifest>(text)?
+        assert back.totals.files == 8
+        assert back.files.len() == 8
+        assert back.files[0].path == "README.md"
+        assert back.files[7].description == "just text"
+    }
+}
+
+test "check passes on a fresh index and reports each kind of drift" {
+    provide { std.sys.MemFs } {
+        fixture()?
+        let m = compute("/repo")?
+        std.sys.write_text("/repo/index.json", render_json(m))?
+        std.sys.write_text("/repo/INDEX.md", render_markdown(m))?
+        assert check("/repo")?.len() == 0
+
+        std.sys.write_text("/repo/plain.md", "changed\n")?
+        let p1 = check("/repo")?
+        assert p1.len() == 3
+        assert p1[0].starts_with("changed file: plain.md (10 -> 8 bytes, sha256 ")
+        assert p1[1].starts_with("totals differ: index.json says 8 files / 72 bytes, tree has 8 files / 70 bytes")
+        assert p1[2] == "INDEX.md is out of date with the files (re-run the script)"
+    }
+}
+
+test "check reports unlisted, missing and stale metadata" {
+    provide { std.sys.MemFs } {
+        fixture()?
+        let m = compute("/repo")?
+        std.sys.write_text("/repo/index.json", render_json(m))?
+        std.sys.write_text("/repo/INDEX.md", render_markdown(m))?
+        std.sys.write_text("/repo/extra.md", "# Extra\n")?
+        let p = check("/repo")?
+        assert p[0] == "unlisted file: extra.md"
+        std.sys.Fs.remove("/repo/extra.md")?
+        std.sys.Fs.remove("/repo/plain.md")?
+        let p2 = check("/repo")?
+        assert p2[0] == "missing file: plain.md"
+        let bad = render_json(m).replace("\"other file\"", "\"stale description\"")
+        std.sys.write_text("/repo/index.json", bad)?
+        let p3 = check("/repo")?
+        assert p3[0] == "stale metadata: data.bin"
+    }
+}
+
+test "check reports missing index files" {
+    provide { std.sys.MemFs } {
+        fixture()?
+        std.sys.Fs.remove("/repo/index.json")?
+        std.sys.Fs.remove("/repo/INDEX.md")?
+        let p = check("/repo")?
+        assert p.len() == 2
+        assert p[0] == "index.json is missing"
+        assert p[1] == "INDEX.md is missing"
+    }
+}

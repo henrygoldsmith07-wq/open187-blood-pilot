@@ -1,0 +1,605 @@
+/// Archive index builder and checker — a Blood rewrite of
+/// `tools/archive-index/build-index.mjs`.
+///
+/// Usage:
+///   archive-index [--root DIR]           write index.json and INDEX.md
+///   archive-index [--root DIR] --check   verify index.json and INDEX.md
+namespace archive_index
+
+pub const GENERATOR: str = "tools/archive-index/build-index.mjs"
+
+const IGNORED: [str; 3] = [".capy-managed.json", "INDEX.md", "index.json"]
+const TEXT_KINDS: [str; 7] = ["markdown", "text", "script", "html", "json", "yaml", "css"]
+const HEX: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+
+const GALLERY_PREFIX: str = "assets/gallery/"
+const ADS_PREFIX: str = "assets/ads/"
+const PHOTOS_PREFIX: str = "shared/photos/"
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct Totals {
+    files: u64,
+    bytes: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FileRow {
+    path: str,
+    bytes: u64,
+    kind: str,
+    sha256: str,
+    description: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Manifest {
+    schema: u64,
+    generator: str,
+    totals: Totals,
+    files: Vec<FileRow>,
+}
+
+fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 || b == 12u8 || b == 11u8
+}
+
+fn basename(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == 47u8 { return path[i + 1..path.len()].clone() }
+    }
+    path.clone()
+}
+
+fn extname(base: str) -> str {
+    let i = base.len()
+    while i > 0 {
+        i -= 1
+        if base.byte(i) == 46u8 {
+            if i == 0 { return "" }
+            return base[i..base.len()].clone()
+        }
+    }
+    ""
+}
+
+fn ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let sb: [u8] = s
+    for b in sb {
+        if b >= 65u8 && b <= 90u8 { buf.push_byte(b + 32u8) } else { buf.push_byte(b) }
+    }
+    buf.to_str() ?? ""
+}
+
+pub fn kind_of(path: str) -> str {
+    let ext = ascii_lower(extname(basename(path)))
+    if ext == ".md" { "markdown" }
+    else if ext == ".txt" { "text" }
+    else if ext == ".json" { "json" }
+    else if ext == ".yml" || ext == ".yaml" { "yaml" }
+    else if ext == ".html" { "html" }
+    else if ext == ".css" { "css" }
+    else if ext == ".mjs" || ext == ".js" || ext == ".ps1" || ext == ".bat" || ext == ".cmd" { "script" }
+    else if ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".gif" || ext == ".webp" { "image" }
+    else if ext == ".mp4" || ext == ".mov" || ext == ".webm" { "video" }
+    else { "other" }
+}
+
+fn is_text_kind(kind: str) -> bool {
+    for k in TEXT_KINDS {
+        if kind == k { return true }
+    }
+    false
+}
+
+fn is_ignored(rel: str) -> bool {
+    for name in IGNORED {
+        if rel == name { return true }
+    }
+    false
+}
+
+fn join_root(root: str, rel: str) -> str {
+    if root == "" || root == "." { return rel.clone() }
+    if root.ends_with("/") || root.ends_with("\\") { return "$root$rel" }
+    "$root/$rel"
+}
+
+fn walk(root: str, rel: str, mut out: Vec<str>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = if rel == "" { root.clone() } else { join_root(root, rel) }
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        if e.name != ".git" {
+            let child = if rel == "" { e.name.clone() } else { "$rel/${e.name}" }
+            if e.kind is .Dir {
+                walk(root, child, mut out)?
+            } else if e.kind is .File {
+                if !is_ignored(child) { out.push(move child) }
+            }
+        }
+    }
+}
+
+fn canonicalize(move bytes: Vec<u8>, kind: str) -> Vec<u8> {
+    if !is_text_kind(kind) { return bytes }
+    let has_cr = false
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n {
+        if bytes[i] == 13u8 {
+            has_cr = true
+            break
+        }
+        i += 1
+    }
+    if !has_cr { return bytes }
+    let out = Vec.with_capacity<u8>(n)
+    i = 0
+    while i < n {
+        let b = bytes[i]
+        if b == 13u8 && i + 1 < n && bytes[i + 1] == 10u8 {
+            i += 1
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    out
+}
+
+fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let out = ""
+    for b in digest {
+        out.push(HEX[(b / 16u8).to_u64()])
+        out.push(HEX[(b % 16u8).to_u64()])
+    }
+    out
+}
+
+fn img_label(name: str) -> str {
+    if name.starts_with("img-") {
+        let i: u64 = 4
+        let n = name.len()
+        let digits = ""
+        while i < n {
+            let b = name.byte(i)
+            if b >= 48u8 && b <= 57u8 {
+                digits.push(name[i..i + 1].clone())
+                i += 1
+            } else {
+                break
+            }
+        }
+        if digits.len() > 0 && i < n && name.byte(i) == 46u8 {
+            let v = std.num.parse_u64(digits) ?? 0
+            return "$v"
+        }
+    }
+    name.clone()
+}
+
+fn strip_cr(line: str) -> str {
+    if line.len() > 0 && line.byte(line.len() - 1) == 13u8 {
+        line[0..line.len() - 1].clone()
+    } else {
+        line.clone()
+    }
+}
+
+fn trim_end(s: str) -> str {
+    let end = s.len()
+    while end > 0 && is_ws_byte(s.byte(end - 1)) { end -= 1 }
+    s[0..end].clone()
+}
+
+fn clean_text(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let pending = false
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 42u8 || b == 96u8 {
+            i += 1
+        } else if is_ws_byte(b) {
+            pending = true
+            i += 1
+        } else {
+            if pending && buf.len() > 0 { buf.push_byte(32u8) }
+            pending = false
+            buf.push_byte(b)
+            i += 1
+        }
+    }
+    buf.to_str() ?? ""
+}
+
+fn truncate(s: str, max: u64) -> str {
+    let count: u64 = 0
+    for c in s.chars() {
+        let _ = c
+        count += 1
+    }
+    if count <= max { return s.clone() }
+    let out = ""
+    let taken: u64 = 0
+    for c in s.chars() {
+        if taken >= max - 1 { break }
+        std.text.push_scalar(mut out, c)
+        taken += 1
+    }
+    let t = trim_end(out)
+    let res = t
+    std.text.push_scalar(mut res, 0x2026u32)
+    res
+}
+
+pub fn heading_from_text(text: str) -> str {
+    let start: u64 = 0
+    if text.len() >= 3 && text.byte(0) == 239u8 && text.byte(1) == 187u8 && text.byte(2) == 191u8 { start = 3 }
+    let body = text[start..text.len()]
+    let lines = body.lines()
+    for line in lines {
+        let l = strip_cr(line)
+        if l.len() > 1 && l.byte(0) == 35u8 && is_ws_byte(l.byte(1)) {
+            let j: u64 = 1
+            while j < l.len() && is_ws_byte(l.byte(j)) { j += 1 }
+            if j < l.len() { return clean_text(l[j..l.len()]) }
+            return ""
+        }
+    }
+    for line in lines {
+        let l = strip_cr(line)
+        if l.trim().len() > 0 { return clean_text(l) }
+    }
+    ""
+}
+
+fn heading_of(abs: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.sys.Fs.read_text(abs) ?? ""
+    heading_from_text(text)
+}
+
+fn fixed_description(rel: str) -> Option<str> {
+    if rel == "README.md" { return .Some("Project overview and contents") }
+    if rel == "docs/guide.md" { return .Some("Usage guide") }
+    if rel == "assets/logo.png" { return .Some("Project logo") }
+    if rel == "scripts/build.sh" { return .Some("Build script") }
+    if rel == "media/demo.mp4" { return .Some("Demo video") }
+    if rel == "notes/todo.txt" { return .Some("Release checklist") }
+    .None
+}
+
+pub fn describe_with(rel: str, heading: str) -> str {
+    let fixed = fixed_description(rel)
+    if fixed is .Some(d) { return d }
+    if rel.starts_with(GALLERY_PREFIX) {
+        let name = rel[GALLERY_PREFIX.len()..rel.len()].clone()
+        return "Gallery image ${img_label(name)} of 13"
+    }
+    if rel.starts_with(ADS_PREFIX) {
+        let name = rel[ADS_PREFIX.len()..rel.len()].clone()
+        return "Ad creative ${img_label(name)} of 5"
+    }
+    if rel.starts_with(PHOTOS_PREFIX) {
+        return "Team photo (29 Nov 2026)"
+    }
+    if rel.ends_with(".md") || rel.ends_with(".txt") {
+        if heading.len() > 0 { return truncate(heading, 110) }
+    }
+    "${kind_of(rel)} file"
+}
+
+fn describe(rel: str, abs: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let heading = if rel.ends_with(".md") || rel.ends_with(".txt") { heading_of(abs)? } else { "" }
+    describe_with(rel, heading)
+}
+
+pub fn compute(root: str) -> Manifest needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rels: Vec<str> = []
+    walk(root, "", mut rels)?
+    let files: Vec<FileRow> = []
+    for rel in rels {
+        let abs = join_root(root, rel)
+        let kind = kind_of(rel)
+        let raw = std.sys.Fs.read(abs)?
+        let canon = canonicalize(move raw, kind)
+        let bytes = canon.len()
+        let sha = sha256_hex(canon)
+        let desc = describe(rel, abs)?
+        files.push(FileRow { path: rel.clone(), bytes: bytes, kind: kind.clone(), sha256: sha, description: desc })
+    }
+    files.sort_by { a, b => a.path.cmp(b.path) }
+    let total_bytes: u64 = 0
+    for f in files { total_bytes += f.bytes }
+    Manifest {
+        schema: 1,
+        generator: GENERATOR.clone(),
+        totals: Totals { files: files.len(), bytes: total_bytes },
+        files: files,
+    }
+}
+
+fn json_escape(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 34u8 { buf.push_str("\\\"") }
+        else if b == 92u8 { buf.push_str("\\\\") }
+        else if b == 8u8 { buf.push_str("\\b") }
+        else if b == 12u8 { buf.push_str("\\f") }
+        else if b == 10u8 { buf.push_str("\\n") }
+        else if b == 13u8 { buf.push_str("\\r") }
+        else if b == 9u8 { buf.push_str("\\t") }
+        else if b < 32u8 {
+            buf.push_str("\\u00")
+            buf.push_byte(hex_digit(b / 16u8))
+            buf.push_byte(hex_digit(b % 16u8))
+        } else {
+            buf.push_byte(b)
+        }
+        i += 1
+    }
+    buf.to_str() ?? ""
+}
+
+pub fn render_json(m: Manifest) -> str {
+    let out = "{\n"
+    out.push("  \"schema\": ${m.schema},\n")
+    out.push("  \"generator\": \"${json_escape(m.generator)}\",\n")
+    out.push("  \"totals\": {\n")
+    out.push("    \"files\": ${m.totals.files},\n")
+    out.push("    \"bytes\": ${m.totals.bytes}\n")
+    out.push("  },\n")
+    if m.files.len() == 0 {
+        out.push("  \"files\": []\n")
+    } else {
+        out.push("  \"files\": [\n")
+        let i: u64 = 0
+        for f in m.files {
+            out.push("    {\n")
+            out.push("      \"path\": \"${json_escape(f.path)}\",\n")
+            out.push("      \"bytes\": ${f.bytes},\n")
+            out.push("      \"kind\": \"${json_escape(f.kind)}\",\n")
+            out.push("      \"sha256\": \"${json_escape(f.sha256)}\",\n")
+            out.push("      \"description\": \"${json_escape(f.description)}\"\n")
+            if i + 1 < m.files.len() {
+                out.push("    },\n")
+            } else {
+                out.push("    }\n")
+            }
+            i += 1
+        }
+        out.push("  ]\n")
+    }
+    out.push("}\n")
+    out
+}
+
+fn fixed1(n: u64, unit: u64) -> str {
+    let x: f64 = n.to_f64() / unit.to_f64()
+    let rounded: u64 = (x * 10.0 + 0.5).to_u64()
+    let whole = rounded / 10u64
+    let frac = rounded % 10u64
+    "$whole.$frac"
+}
+
+fn fixed2(n: u64, unit: u64) -> str {
+    let x: f64 = n.to_f64() / unit.to_f64()
+    let rounded: u64 = (x * 100.0 + 0.5).to_u64()
+    let whole = rounded / 100u64
+    let frac = rounded % 100u64
+    if frac < 10u64 { "$whole.0$frac" } else { "$whole.$frac" }
+}
+
+fn format_size(n: u64) -> str {
+    if n < 1024u64 { return "$n B" }
+    if n < 1048576u64 { return "${(n + 512u64) / 1024u64} KB" }
+    "${fixed1(n, 1048576u64)} MB"
+}
+
+fn format_bytes(n: u64) -> str {
+    if n < 1024u64 { return "$n B" }
+    if n < 1048576u64 { return "${fixed1(n, 1024u64)} KB" }
+    "${fixed2(n, 1048576u64)} MB"
+}
+
+fn group_thousands(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    let len = digits.len()
+    let i: u64 = 0
+    while i < len {
+        if i > 0 && (len - i) % 3u64 == 0u64 { out.push(",") }
+        out.push(digits[i..i + 1].clone())
+        i += 1
+    }
+    out
+}
+
+pub fn render_markdown(m: Manifest) -> str {
+    let lines: Vec<str> = []
+    lines.push("# Archive index")
+    lines.push("")
+    lines.push("Generated by `node tools/archive-index/build-index.mjs` from the files in this repository. Do not edit by hand: re-run the script after adding or changing files, then verify with `node tools/archive-index/build-index.mjs --check`.")
+    lines.push("")
+    lines.push("- **Files:** ${m.totals.files}")
+    lines.push("- **Total size:** ${format_bytes(m.totals.bytes)} (${group_thousands(m.totals.bytes)} bytes)")
+    lines.push("- **Machine-readable manifest:** [index.json](index.json) (full SHA-256 per file)")
+    lines.push("")
+
+    let group_index: Map<str, u64> = Map.new()
+    let groups: Vec<str> = []
+    let rows: Vec<Vec<u64>> = []
+    let fi: u64 = 0
+    for f in m.files {
+        let slash = f.path.find("/") ?? std.u64.MAX
+        let group = if slash == std.u64.MAX { "" } else { f.path[0..slash + 1].clone() }
+        let idx = group_index.lookup(group) ?? std.u64.MAX
+        let g: u64 = 0
+        if idx == std.u64.MAX {
+            g = groups.len()
+            group_index.insert(group.clone(), g)
+            groups.push(group)
+            rows.push(Vec.new<u64>())
+        } else {
+            g = idx
+        }
+        rows[g].push(fi)
+        fi += 1
+    }
+
+    let gi: u64 = 0
+    while gi < groups.len() {
+        let group = groups[gi]
+        lines.push(if group == "" { "## Root files" } else { "## $group" })
+        lines.push("")
+        lines.push("| File | Size | Kind | SHA-256 | Description |")
+        lines.push("| --- | ---: | --- | --- | --- |")
+        for ri in rows[gi] {
+            let f = m.files[ri]
+            let name = if group == "" { f.path.clone() } else { f.path[group.len()..f.path.len()].clone() }
+            let desc = f.description.replace("|", "\\|")
+            lines.push("| [$name](${f.path}) | ${format_size(f.bytes)} | ${f.kind} | `${f.sha256[0..12].clone()}` | $desc |")
+        }
+        lines.push("")
+        gi += 1
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn check_manifest(manifest: Manifest, committed_json: Option<str>, md: Option<str>) -> Vec<str> {
+    let problems: Vec<str> = []
+    if committed_json is .None {
+        problems.push("index.json is missing")
+    } else if committed_json is .Some(text) {
+        let parsed: Result<Manifest, std.json.Bad> = try std.json.decode<Manifest>(text)
+        if parsed is .Err(e) {
+            problems.push("index.json is not valid JSON: ${e}")
+        } else if parsed is .Ok(committed) {
+            let committed_by_path: Map<str, u64> = Map.new()
+            let ci: u64 = 0
+            for cf in committed.files {
+                committed_by_path.insert(cf.path.clone(), ci)
+                ci += 1
+            }
+            let current_by_path: Map<str, u64> = Map.new()
+            let mi: u64 = 0
+            for mf in manifest.files {
+                current_by_path.insert(mf.path.clone(), mi)
+                mi += 1
+            }
+            for mf in manifest.files {
+                let old_idx = committed_by_path.lookup(mf.path) ?? std.u64.MAX
+                if old_idx == std.u64.MAX {
+                    problems.push("unlisted file: ${mf.path}")
+                } else {
+                    let old = committed.files[old_idx]
+                    if old.bytes != mf.bytes || old.sha256 != mf.sha256 {
+                        problems.push("changed file: ${mf.path} (${old.bytes} -> ${mf.bytes} bytes, sha256 ${old.sha256[0..12].clone()} -> ${mf.sha256[0..12].clone()})")
+                    } else if old.kind != mf.kind || old.description != mf.description {
+                        problems.push("stale metadata: ${mf.path}")
+                    }
+                }
+            }
+            for cf in committed.files {
+                if !current_by_path.contains(cf.path) {
+                    problems.push("missing file: ${cf.path}")
+                }
+            }
+            if committed.totals.files != manifest.totals.files || committed.totals.bytes != manifest.totals.bytes {
+                problems.push("totals differ: index.json says ${committed.totals.files} files / ${committed.totals.bytes} bytes, tree has ${manifest.totals.files} files / ${manifest.totals.bytes} bytes")
+            }
+        }
+    }
+    if md is .None {
+        problems.push("INDEX.md is missing")
+    } else if md is .Some(md_text) {
+        if md_text != render_markdown(manifest) {
+            problems.push("INDEX.md is out of date with the files (re-run the script)")
+        }
+    }
+    problems
+}
+
+pub fn check(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let manifest = compute(root)?
+    let json_path = join_root(root, "index.json")
+    let md_path = join_root(root, "INDEX.md")
+    let committed: Option<str> = if std.sys.Fs.exists(json_path)? { .Some(std.sys.Fs.read_text(json_path) ?? "") } else { .None }
+    let md: Option<str> = if std.sys.Fs.exists(md_path)? { .Some(std.sys.Fs.read_text(md_path) ?? "") } else { .None }
+    check_manifest(manifest, committed, md)
+}
+
+fn run(root: str, check_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if check_mode {
+        let problems = check(root)?
+        if problems.len() > 0 {
+            std.sys.Stdio.eprintln("Archive check failed:")
+            for p in problems {
+                std.sys.Stdio.eprintln(" - $p")
+            }
+            return 1
+        }
+        let manifest = compute(root)?
+        let msg = "Archive check passed: ${manifest.totals.files} files, ${format_bytes(manifest.totals.bytes)}, all SHA-256 hashes match."
+        std.sys.Stdio.write_out("$msg\n")?
+        0
+    } else {
+        let manifest = compute(root)?
+        let json = render_json(manifest)
+        let md = render_markdown(manifest)
+        std.sys.Fs.write(join_root(root, "index.json"), std.bytes.of_str(json))?
+        std.sys.Fs.write(join_root(root, "INDEX.md"), std.bytes.of_str(md))?
+        let summary = "{\"wrote\":[\"index.json\",\"INDEX.md\"],\"files\":${manifest.totals.files},\"bytes\":${manifest.totals.bytes}}"
+        std.sys.Stdio.write_out("$summary\n")?
+        0
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let check_mode = false
+    let root = "."
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--check" {
+            check_mode = true
+        } else if a == "--root" {
+            if i + 1 < args.len() {
+                root = args[i + 1].clone()
+                i += 1
+            } else {
+                std.sys.Stdio.eprintln("archive-index: --root needs a directory")
+                return 2
+            }
+        } else if a.starts_with("--root=") {
+            root = a[7..a.len()].clone()
+        } else if a == "-h" || a == "--help" {
+            std.sys.Stdio.write_out("usage: archive-index [--root DIR] [--check]\n") ?? ()
+            return 0
+        } else {
+            std.sys.Stdio.eprintln("archive-index: unknown argument: $a")
+            return 2
+        }
+        i += 1
+    }
+    try {
+        run(root, check_mode)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("archive-index: I/O error")
+            1
+        },
+    }
+}
