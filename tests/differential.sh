@@ -53,8 +53,12 @@ diff -u "$WORK/node/INDEX.md" "$WORK/blood/INDEX.md"
 echo "write mode: identical (index.json, INDEX.md, stdout)"
 
 # 2. Check mode on a fresh index: stdout and exit code must match.
-(cd "$WORK/node" && node tools/archive-index/build-index.mjs --check > "$WORK/node-check.out" 2>&1; echo $? > "$WORK/node-check.code")
-(cd "$WORK/blood" && "$BLOOD_BIN" --root . --check > "$WORK/blood-check.out" 2>&1; echo $? > "$WORK/blood-check.code")
+rc=0
+(cd "$WORK/node" && node tools/archive-index/build-index.mjs --check > "$WORK/node-check.out" 2>&1) || rc=$?
+echo "$rc" > "$WORK/node-check.code"
+rc=0
+(cd "$WORK/blood" && "$BLOOD_BIN" --root . --check > "$WORK/blood-check.out" 2>&1) || rc=$?
+echo "$rc" > "$WORK/blood-check.code"
 diff -u "$WORK/node-check.out" "$WORK/blood-check.out"
 diff -u "$WORK/node-check.code" "$WORK/blood-check.code"
 echo "check mode (clean): identical ($(cat "$WORK/blood-check.out"))"
@@ -65,8 +69,12 @@ for d in node blood; do
   printf '# Extra\n' > "$WORK/$d/extra.md"
   rm "$WORK/$d/data.bin"
 done
-(cd "$WORK/node" && node tools/archive-index/build-index.mjs --check > "$WORK/node-drift.out" 2>&1; echo $? > "$WORK/node-drift.code")
-(cd "$WORK/blood" && "$BLOOD_BIN" --root . --check > "$WORK/blood-drift.out" 2>&1; echo $? > "$WORK/blood-drift.code")
+rc=0
+(cd "$WORK/node" && node tools/archive-index/build-index.mjs --check > "$WORK/node-drift.out" 2>&1) || rc=$?
+echo "$rc" > "$WORK/node-drift.code"
+rc=0
+(cd "$WORK/blood" && "$BLOOD_BIN" --root . --check > "$WORK/blood-drift.out" 2>&1) || rc=$?
+echo "$rc" > "$WORK/blood-drift.code"
 diff -u "$WORK/node-drift.out" "$WORK/blood-drift.out"
 diff -u "$WORK/node-drift.code" "$WORK/blood-drift.code"
 echo "check mode (drift): identical (exit $(cat "$WORK/blood-drift.code"), $(wc -l < "$WORK/blood-drift.out") lines)"
@@ -75,8 +83,12 @@ echo "check mode (drift): identical (exit $(cat "$WORK/blood-drift.code"), $(wc 
 for d in node blood; do
   rm "$WORK/$d/index.json" "$WORK/$d/INDEX.md"
 done
-(cd "$WORK/node" && node tools/archive-index/build-index.mjs --check > "$WORK/node-missing.out" 2>&1; echo $? > "$WORK/node-missing.code")
-(cd "$WORK/blood" && "$BLOOD_BIN" --root . --check > "$WORK/blood-missing.out" 2>&1; echo $? > "$WORK/blood-missing.code")
+rc=0
+(cd "$WORK/node" && node tools/archive-index/build-index.mjs --check > "$WORK/node-missing.out" 2>&1) || rc=$?
+echo "$rc" > "$WORK/node-missing.code"
+rc=0
+(cd "$WORK/blood" && "$BLOOD_BIN" --root . --check > "$WORK/blood-missing.out" 2>&1) || rc=$?
+echo "$rc" > "$WORK/blood-missing.code"
 diff -u "$WORK/node-missing.out" "$WORK/blood-missing.out"
 diff -u "$WORK/node-missing.code" "$WORK/blood-missing.code"
 echo "check mode (missing index): identical"
