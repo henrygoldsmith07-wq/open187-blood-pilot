@@ -1,0 +1,72 @@
+name: walkstat-bench
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang lld
+          clang --version | head -n 1
+
+      - name: Install Blood 0.0.25
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o /tmp/blood-install.sh https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh /tmp/blood-install.sh --version 0.0.25 --root "$RUNNER_TEMP/blood-root"
+          echo "$RUNNER_TEMP/blood-root/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood-cache" >> "$GITHUB_ENV"
+          store="$RUNNER_TEMP/blood-root/toolchains/v0.0.25/std-store"
+          if [ -d "$store" ]; then echo "BLOOD_STD_STORE=$store" >> "$GITHUB_ENV"; fi
+
+      - name: Build walkstat
+        run: |
+          set -euo pipefail
+          blood --version
+          cd walkstat
+          blood check
+          blood build walkstat.main -o "$RUNNER_TEMP/walkstat"
+          "$RUNNER_TEMP/walkstat" --help
+
+      - name: Make a test tree (5,000 files, nested)
+        run: |
+          python3 - <<'PY'
+          import os, random
+          random.seed(7)
+          root = os.path.join(os.environ["RUNNER_TEMP"], "tree")
+          for i in range(5000):
+              d = os.path.join(root, f"d{i % 50}", f"s{i % 7}")
+              os.makedirs(d, exist_ok=True)
+              with open(os.path.join(d, f"f{i}.bin"), "wb") as f:
+                  f.write(b"x" * random.randint(1, 20000))
+          print("tree built")
+          PY
+
+      - name: Benchmark walkstat vs du and Node
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP/tree"
+          echo "== walkstat (text) =="
+          /usr/bin/time -v "$RUNNER_TEMP/walkstat" "$T" 2>&1 | grep -E "root:|files:|bytes:|largest:|Elapsed|User time|System time|Maximum resident"
+          echo "== walkstat --json =="
+          "$RUNNER_TEMP/walkstat" "$T" --json | head -c 300; echo
+          echo "== du -sb =="
+          /usr/bin/time -f "du wall=%e s" du -sb "$T"
+          echo "== node fs walk =="
+          cat > /tmp/walk.mjs <<'JS'
+          import fs from 'node:fs'; import path from 'node:path';
+          const root = process.argv[2]; let bytes = 0, files = 0;
+          const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (e.isFile()) { bytes += fs.statSync(p).size; files++; } } };
+          const t = Date.now(); walk(root); console.log(JSON.stringify({ files, bytes, ms: Date.now() - t }));
+          JS
+          /usr/bin/time -f "node wall=%e s maxrss=%M KB" node /tmp/walk.mjs "$T"
