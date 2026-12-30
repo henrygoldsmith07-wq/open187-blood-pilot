@@ -5,6 +5,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: write
+
 jobs:
   bench:
     runs-on: ubuntu-24.04
@@ -56,17 +59,30 @@ jobs:
         run: |
           set -euo pipefail
           T="$RUNNER_TEMP/tree"
-          echo "== walkstat (text) =="
-          /usr/bin/time -v "$RUNNER_TEMP/walkstat" "$T" 2>&1 | grep -E "root:|files:|bytes:|largest:|Elapsed|User time|System time|Maximum resident"
-          echo "== walkstat --json =="
-          "$RUNNER_TEMP/walkstat" "$T" --json | head -c 300; echo
-          echo "== du -sb =="
-          /usr/bin/time -f "du wall=%e s" du -sb "$T"
-          echo "== node fs walk =="
-          cat > /tmp/walk.mjs <<'JS'
+          OUT="$GITHUB_WORKSPACE/walkstat/BENCH.md"
+          {
+            echo "# walkstat benchmark ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
+            echo
+            echo '```'
+            echo '== walkstat (text) =='
+            /usr/bin/time -v "$RUNNER_TEMP/walkstat" "$T" 2>&1 | grep -E 'root:|files:|bytes:|largest:|Elapsed|User time|System time|Maximum resident'
+            echo '== walkstat --json =='
+            "$RUNNER_TEMP/walkstat" "$T" --json | head -c 300; echo
+            echo '== du -sb =='
+            /usr/bin/time -f 'du wall=%e s' du -sb "$T"
+            echo '== node fs walk =='
+            cat > /tmp/walk.mjs <<'JS'
           import fs from 'node:fs'; import path from 'node:path';
           const root = process.argv[2]; let bytes = 0, files = 0;
           const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (e.isFile()) { bytes += fs.statSync(p).size; files++; } } };
           const t = Date.now(); walk(root); console.log(JSON.stringify({ files, bytes, ms: Date.now() - t }));
           JS
-          /usr/bin/time -f "node wall=%e s maxrss=%M KB" node /tmp/walk.mjs "$T"
+            /usr/bin/time -f 'node wall=%e s maxrss=%M KB' node /tmp/walk.mjs "$T"
+            echo '```'
+          } > "$OUT"
+          cat "$OUT"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add walkstat/BENCH.md
+          git commit -m 'walkstat benchmark result [skip ci]' || true
+          git push || true
