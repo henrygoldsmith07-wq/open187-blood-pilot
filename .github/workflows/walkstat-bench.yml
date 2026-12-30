@@ -86,3 +86,67 @@ jobs:
           git add walkstat/BENCH.md
           git commit -m 'walkstat benchmark result [skip ci]' || true
           git push || true
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure LLVM (clang + lld-link) on PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = Join-Path $env:ProgramFiles 'LLVM\bin'
+          if (-not ((Test-Path "$bin\clang.exe") -and (Test-Path "$bin\lld-link.exe"))) {
+            choco install llvm -y --no-progress
+          }
+          if (-not (Test-Path "$bin\clang.exe")) { $bin = 'C:\Program Files\LLVM\bin' }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$bin\clang.exe" --version | Select-Object -First 1
+
+      - name: Install Blood 0.0.25 (Windows zip)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '0.0.25'
+          $zip = Join-Path $env:RUNNER_TEMP "blood-$ver-windows-x86_64.zip"
+          $url = "https://github.com/anomalyco/blood/releases/download/v$ver/blood-$ver-windows-x86_64.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+          $dir = Join-Path $env:RUNNER_TEMP 'blood'
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          Get-ChildItem $dir | ForEach-Object { Write-Host $_.Name }
+          $binDir = Join-Path $dir 'bin'
+          if (-not (Test-Path $binDir)) { $binDir = $dir }
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $store = Join-Path $dir 'share\blood\std-store'
+          if (-not (Test-Path $store)) { $store = Join-Path $dir 'std-store' }
+          "BLOOD_STD_STORE=$store" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build walkstat.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          blood --version
+          cd walkstat
+          blood check
+          blood build walkstat.main -o "$env:RUNNER_TEMP\walkstat.exe"
+          & "$env:RUNNER_TEMP\walkstat.exe" --help
+
+      - name: Windows benchmark (walkstat vs PowerShell vs Node)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'tree'
+          python -c "import os,random; random.seed(7); root=r'$root'; [ (os.makedirs(os.path.join(root,f'd{i%50}',f's{i%7}'),exist_ok=True), open(os.path.join(root,f'd{i%50}',f's{i%7}',f'f{i}.bin'),'wb').write(b'x'*random.randint(1,20000))) for i in range(5000) ]; print('tree built')"
+          $out = "$env:GITHUB_WORKSPACE\walkstat\BENCH-WINDOWS.md"
+          "# walkstat Windows benchmark ($(Get-Date -Format o))" | Out-File -FilePath $out -Encoding utf8
+          $sw = [System.Diagnostics.Stopwatch]::StartNew(); $ws = & "$env:RUNNER_TEMP\walkstat.exe" $root; $sw.Stop(); $ws | Out-File -FilePath $out -Append -Encoding utf8; "walkstat_ms=$($sw.ElapsedMilliseconds)" | Out-File -FilePath $out -Append -Encoding utf8
+          $sw = [System.Diagnostics.Stopwatch]::StartNew(); $m = Get-ChildItem -Recurse -File $root | Measure-Object -Property Length -Sum; $sw.Stop(); "powershell_files=$($m.Count) bytes=$($m.Sum) ms=$($sw.ElapsedMilliseconds)" | Out-File -FilePath $out -Append -Encoding utf8
+          $sw = [System.Diagnostics.Stopwatch]::StartNew(); $nj = node -e "const fs=require('node:fs'),path=require('node:path');let b=0,f=0;const w=d=>{for(const e of fs.readdirSync(d,{withFileTypes:true})){const p=path.join(d,e.name);if(e.isDirectory())w(p);else if(e.isFile()){b+=fs.statSync(p).size;f++}}};const t=Date.now();w(process.argv[1]);console.log(JSON.stringify({files:f,bytes:b,ms:Date.now()-t}))" $root; $sw.Stop(); "node=$nj total_ms=$($sw.ElapsedMilliseconds)" | Out-File -FilePath $out -Append -Encoding utf8
+          Get-Content $out
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add walkstat/BENCH-WINDOWS.md
+          git commit -m 'walkstat Windows benchmark [skip ci]' || true
+          git push || true
