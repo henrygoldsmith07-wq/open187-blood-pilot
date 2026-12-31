@@ -1,0 +1,141 @@
+/// eatup_rules - pure rules from eatup-pro cleaner.py (categories, temp detection).
+namespace eatup_rules
+
+const VIDEO_EXTS: [str; 7] = [".mp4", ".avi", ".mkv", ".mov", ".wmv", ".flv", ".m4v"]
+const DOC_EXTS: [str; 10] = [".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".rtf", ".txt"]
+const IMG_EXTS: [str; 8] = [".jpg", ".jpeg", ".png", ".gif", ".bmp", ".svg", ".webp", ".raw"]
+const MUSIC_EXTS: [str; 7] = [".mp3", ".wav", ".flac", ".aac", ".ogg", ".wma", ".m4a"]
+const APP_EXTS: [str; 5] = [".exe", ".msi", ".dll", ".sys", ".drv"]
+const SYSTEM_DIRS: [str; 7] = ["windows", "program files", "program files (x86)", "programdata", "system volume information", "$$windows.~bt", "$$windows.~ws"]
+const TRASH_DIRS: [str; 1] = ["$$recycle.bin"]
+const DOWNLOAD_DIRS: [str; 1] = ["downloads"]
+const ROOT_TEMP_DIRS: [str; 2] = ["temp", "tmp"]
+const TEMP_SUFFIXES: [str; 4] = [".tmp", ".temp", ".crdownload", ".part"]
+const TEMP_PREFIXES: [str; 1] = ["~$$"]
+
+fn ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let bs: [u8] = s
+    for b in bs {
+        if b >= 65u8 && b <= 90u8 { buf.push_byte(b + 32u8) } else { buf.push_byte(b) }
+    }
+    buf.to_str() ?? ""
+}
+
+fn basename(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 { return path[i + 1..path.len()].clone() }
+    }
+    path.clone()
+}
+
+fn extname(base: str) -> str {
+    let i = base.len()
+    while i > 0 {
+        i -= 1
+        if base.byte(i) == 46u8 {
+            if i == 0 { return "" }
+            return base[i..base.len()].clone()
+        }
+    }
+    ""
+}
+
+fn parts_of(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = path.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            if i > start { out.push(ascii_lower(path[start..i].clone())) }
+            start = i + 1
+        }
+        i += 1
+    }
+    if n > start { out.push(ascii_lower(path[start..n].clone())) }
+    out
+}
+
+fn in_system(parts: Vec<str>) -> bool {
+    for p in parts { for n in SYSTEM_DIRS { if p == n { return true } } }
+    false
+}
+
+fn in_trash(parts: Vec<str>) -> bool {
+    for p in parts { for n in TRASH_DIRS { if p == n { return true } } }
+    false
+}
+
+fn in_downloads(parts: Vec<str>) -> bool {
+    for p in parts { for n in DOWNLOAD_DIRS { if p == n { return true } } }
+    false
+}
+
+fn has_pair(parts: Vec<str>, a: str, b: str) -> bool {
+    let n = parts.len()
+    if n < 2 { return false }
+    let i: u64 = 0
+    while i + 1 < n {
+        if parts[i] == a && parts[i + 1] == b { return true }
+        i += 1
+    }
+    false
+}
+
+fn has_triple(parts: Vec<str>, a: str, b: str, c: str) -> bool {
+    let n = parts.len()
+    if n < 3 { return false }
+    let i: u64 = 0
+    while i + 2 < n {
+        if parts[i] == a && parts[i + 1] == b && parts[i + 2] == c { return true }
+        i += 1
+    }
+    false
+}
+
+fn in_root_temp(parts: Vec<str>) -> bool {
+    if parts.len() >= 1 {
+        for n in ROOT_TEMP_DIRS { if parts[0] == n { return true } }
+    }
+    false
+}
+
+pub fn classify(path: str) -> str {
+    if is_temp_path(path) { return "Temporary" }
+    let parts = parts_of(path)
+    let base = ascii_lower(basename(path))
+    let ext = extname(base)
+    if in_system(parts.clone()) { return "System" }
+    if in_trash(parts.clone()) { return "Temporary" }
+    if in_downloads(parts.clone()) { return "Downloads" }
+    for e in VIDEO_EXTS { if ext == e { return "Videos" } }
+    for e in DOC_EXTS { if ext == e { return "Documents" } }
+    for e in IMG_EXTS { if ext == e { return "Images" } }
+    for e in MUSIC_EXTS { if ext == e { return "Music" } }
+    for e in APP_EXTS { if ext == e { return "Applications" } }
+    "Other"
+}
+
+pub fn is_temp_path(path: str) -> bool {
+    let parts = parts_of(path)
+    let base = ascii_lower(basename(path))
+    let ext = extname(base)
+    for s in TEMP_SUFFIXES { if ext == s { return true } }
+    for p in TEMP_PREFIXES { if base.starts_with(p) { return true } }
+    if has_triple(parts.clone(), "appdata", "local", "temp") { return true }
+    if has_pair(parts.clone(), "windows", "temp") { return true }
+    in_root_temp(parts)
+}
+
+pub fn is_duplicate_candidate(bytes: u64) -> bool {
+    bytes >= 1024u64
+}
+
+pub fn is_large(bytes: u64, min_bytes: u64) -> bool {
+    bytes >= min_bytes
+}

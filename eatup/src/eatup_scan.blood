@@ -1,0 +1,189 @@
+/// eatup_scan - directory scan built on the eatup_rules pure rules.
+namespace eatup_rules
+
+const CAT_NAMES: [str; 9] = ["Applications", "Videos", "Documents", "Images", "Music", "Downloads", "System", "Temporary", "Other"]
+const GB: u64 = 1073741824u64
+const DAY_NS: i64 = 86400000000000
+const MD5_HEX: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+
+pub struct Row {
+    path: str,
+    bytes: u64,
+    category: str,
+    is_temp: bool,
+    age_days: u64,
+}
+
+pub struct DupGroup {
+    md5: str,
+    bytes: u64,
+    paths: Vec<str>,
+}
+
+fn join_root(root: str, rel: str) -> str {
+    if root == "" || root == "." { return rel.clone() }
+    if root.ends_with("/") || root.ends_with("\\") { return "$root$rel" }
+    "$root/$rel"
+}
+
+fn walk_rows(root: str, rel: str, depth: u64, max_depth: u64, now_ns: i64, mut out: Vec<Row>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > max_depth { return }
+    let dir = if rel == "" { root.clone() } else { join_root(root, rel) }
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        let child = if rel == "" { e.name.clone() } else { "$rel/${e.name}" }
+        if e.kind is .Dir {
+            walk_rows(root, child.clone(), depth + 1, max_depth, now_ns, mut out)?
+        } else if e.kind is .File {
+            let st = std.sys.Fs.lstat(join_root(root, child.clone()))?
+            let age_raw = if now_ns > st.modified.ns { (now_ns - st.modified.ns) / DAY_NS } else { 0 }; let age = age_raw.to_u64()
+            out.push(Row { path: child.clone(), bytes: st.len, category: classify(child.clone()), is_temp: is_temp_path(child.clone()), age_days: age })
+        }
+    }
+}
+
+fn md5_hex_file(path: str) -> str needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) ?? std.bytes.of_str("")
+    let d = std.crypto.md5(data)
+    let out = ""
+    let i: u64 = 0
+    while i < 16 {
+        let b = d[i]
+        out = "$out${MD5_HEX[b >> 4]}${MD5_HEX[b & 15u8]}"
+        i += 1
+    }
+    out
+}
+
+pub fn count_category(rows: Vec<Row>, cat: str) -> (u64, u64) {
+    let files: u64 = 0
+    let bytes: u64 = 0
+    for r in rows {
+        if r.category == cat { files += 1; bytes += r.bytes }
+    }
+    (files, bytes)
+}
+
+pub fn temp_totals(rows: Vec<Row>, min_age_days: u64) -> (u64, u64) {
+    let files: u64 = 0
+    let bytes: u64 = 0
+    for r in rows {
+        if r.is_temp && r.age_days >= min_age_days { files += 1; bytes += r.bytes }
+    }
+    (files, bytes)
+}
+
+pub fn large_totals(rows: Vec<Row>, min_bytes: u64) -> (u64, u64) {
+    let files: u64 = 0
+    let bytes: u64 = 0
+    for r in rows {
+        if is_large(r.bytes, min_bytes) { files += 1; bytes += r.bytes }
+    }
+    (files, bytes)
+}
+
+pub fn find_duplicates(root: str, rows: Vec<Row>) -> Vec<DupGroup> needs { std.sys.Fs } {
+    let cand: Vec<u64> = []
+    let i: u64 = 0
+    for r in rows {
+        if is_duplicate_candidate(r.bytes) { cand.push(i) }
+        i += 1
+    }
+    let hashes: Vec<str> = []
+    for ci in cand {
+        let p = join_root(root, rows[ci].path.clone())
+        hashes.push(md5_hex_file(p))
+    }
+    let used: Vec<u8> = []
+    let k: u64 = 0
+    while k < cand.len() { used.push(0u8); k += 1 }
+    let groups: Vec<DupGroup> = []
+    let a: u64 = 0
+    while a < cand.len() {
+        if used[a] == 0u8 {
+            let paths: Vec<str> = []
+            paths.push(rows[cand[a]].path.clone())
+            let b = a + 1
+            while b < cand.len() {
+                if used[b] == 0u8 && rows[cand[b]].bytes == rows[cand[a]].bytes && hashes[b] == hashes[a] {
+                    used[b] = 1u8
+                    paths.push(rows[cand[b]].path.clone())
+                }
+                b += 1
+            }
+            if paths.len() > 1 {
+                groups.push(DupGroup { md5: hashes[a].clone(), bytes: rows[cand[a]].bytes, paths: paths })
+            }
+        }
+        a += 1
+    }
+    groups
+}
+
+fn json_escape(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let bs: [u8] = s
+    for b in bs {
+        if b == 34u8 { buf.push_byte(92u8); buf.push_byte(34u8) }
+        else if b == 92u8 { buf.push_byte(92u8); buf.push_byte(92u8) }
+        else if b == 10u8 { buf.push_byte(92u8); buf.push_byte(110u8) }
+        else if b == 13u8 { buf.push_byte(92u8); buf.push_byte(114u8) }
+        else if b == 9u8 { buf.push_byte(92u8); buf.push_byte(116u8) }
+        else { buf.push_byte(b) }
+    }
+    buf.to_str() ?? ""
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    let root = "."
+    let max_depth: u64 = 5
+    let min_temp_age: u64 = 1
+    let large_min: u64 = GB
+    let json = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" { json = true }
+        else if a == "--max-depth" { if i + 1 < args.len() { max_depth = std.num.parse_u64(args[i + 1]) ?? 5u64; i += 1 } }
+        else if a == "-h" || a == "--help" { std.sys.Stdio.write_out("usage: eatup-scan [ROOT] [--json] [--max-depth N]\n") ?? (); return 0 }
+        else { root = a.clone() }
+        i += 1
+    }
+    let now_ns = std.sys.Clock.wall().ns
+    let rows: Vec<Row> = []
+    try { walk_rows(root, "", 0, max_depth, now_ns, mut rows)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("eatup-scan: I/O error"); return 1 } }
+    let total_files: u64 = 0
+    let total_bytes: u64 = 0
+    for r in rows { total_files += 1; total_bytes += r.bytes }
+    let (temp_files, temp_bytes) = temp_totals(rows.clone(), min_temp_age)
+    let (large_files, large_bytes) = large_totals(rows.clone(), large_min)
+    let groups = find_duplicates(root.clone(), rows.clone())
+    let dup_groups: u64 = groups.len()
+    let dup_bytes: u64 = 0
+    for g in groups { dup_bytes += g.bytes * (g.paths.len() - 1) }
+    if json {
+        let cats = ""
+        for c in CAT_NAMES {
+            let (cf, cb) = count_category(rows.clone(), c)
+            if cats != "" { cats = "$cats," }
+            cats = "$cats{\"name\":\"$c\",\"files\":${cf},\"bytes\":${cb}}"
+        }
+        let dups = ""
+        for g in groups {
+            let ps = ""
+            for p in g.paths {
+                if ps != "" { ps = "$ps," }
+                ps = "$ps\"${json_escape(p)}\""
+            }
+            if dups != "" { dups = "$dups," }
+            dups = "$dups{\"md5\":\"${g.md5}\",\"bytes\":${g.bytes},\"paths\":[$ps]}"
+        }
+        let out = "{\"root\":\"${json_escape(root)}\",\"files\":${total_files},\"bytes\":${total_bytes},\"categories\":[$cats],\"temp\":{\"files\":${temp_files},\"bytes\":${temp_bytes}},\"large\":{\"files\":${large_files},\"bytes\":${large_bytes}},\"duplicate_groups\":${dup_groups},\"duplicate_bytes\":${dup_bytes},\"duplicates\":[$dups]}\n"
+        std.sys.Stdio.write_out(out) ?? ()
+    } else {
+        std.sys.Stdio.write_out("root: $root\nfiles: ${total_files}\nbytes: ${total_bytes}\ntemp: ${temp_files} files, ${temp_bytes} bytes\nlarge: ${large_files} files, ${large_bytes} bytes\nduplicates: ${dup_groups} groups, ${dup_bytes} bytes reclaimable\n") ?? ()
+        for c in CAT_NAMES { let (cf, cb) = count_category(rows.clone(), c); std.sys.Stdio.write_out("  ${c}: ${cf} files, ${cb} bytes\n") ?? () }
+    }
+    0
+}

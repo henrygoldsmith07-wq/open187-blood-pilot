@@ -1,0 +1,33 @@
+name: eatup-check
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang lld
+          clang --version | head -n 1
+
+      - name: Install Blood 0.0.25
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o /tmp/blood-install.sh https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh /tmp/blood-install.sh --version 0.0.25 --root "$RUNNER_TEMP/blood-root"
+          echo "$RUNNER_TEMP/blood-root/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood-cache" >> "$GITHUB_ENV"
+          store="$RUNNER_TEMP/blood-root/toolchains/v0.0.25/std-store"
+          if [ -d "$store" ]; then echo "BLOOD_STD_STORE=$store" >> "$GITHUB_ENV"; fi
+
+      - name: Run the one-script check
+        run: bash eatup/check.sh

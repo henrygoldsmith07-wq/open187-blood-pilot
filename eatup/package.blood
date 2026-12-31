@@ -1,0 +1,5 @@
+Package {
+    name: "eatup-rules"
+    version: "0.1.0"
+    entry: "eatup_rules.main"
+}

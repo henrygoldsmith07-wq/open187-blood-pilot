@@ -1,0 +1,31 @@
+namespace eatup_rules
+
+test "classify maps extensions and directories like cleaner.py" {
+    assert classify("C:\\Users\\a\\Videos\\clip.mp4") == "Videos"
+    assert classify("C:\\Users\\a\\docs\\report.PDF") == "Documents"
+    assert classify("C:\\Users\\a\\pics\\x.JPG") == "Images"
+    assert classify("C:\\Users\\a\\music\\song.flac") == "Music"
+    assert classify("C:\\Users\\a\\Downloads\\setup.exe") == "Downloads"
+    assert classify("C:\\Windows\\System32\\x.dll") == "System"
+    assert classify("C:\\$$Recycle.Bin\\S-1-5\\$$R1.bin") == "Temporary"
+    assert classify("C:\\Users\\a\\AppData\\Local\\Temp\\foo.txt") == "Temporary"
+    assert classify("C:\\Windows\\Temp\\x.log") == "Temporary"
+    assert classify("C:\\Users\\a\\notes.bin") == "Other"
+}
+
+test "is_temp_path matches suffixes, prefixes and temp dirs" {
+    assert is_temp_path("C:\\Users\\a\\AppData\\Local\\Temp\\foo.txt")
+    assert is_temp_path("C:\\Windows\\Temp\\x.log")
+    assert is_temp_path("C:\\Users\\a\\file.tmp")
+    assert is_temp_path("C:\\Users\\a\\~$$report.docx")
+    assert is_temp_path("Temp/x.log")
+    assert !is_temp_path("C:\\Users\\a\\Documents\\report.docx")
+    assert !is_temp_path("C:\\Users\\a\\node_modules\\tmp\\x.js")
+}
+
+test "thresholds match cleaner.py constants" {
+    assert is_duplicate_candidate(1024)
+    assert !is_duplicate_candidate(1023)
+    assert is_large(1073741824, 1073741824)
+    assert !is_large(1073741823, 1073741824)
+}
